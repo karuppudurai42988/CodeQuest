@@ -20,6 +20,13 @@ const SAMPLE_PROBLEMS = [
         languages: ["python", "javascript", "java", "cpp"],
         jsEntry: "sayHello",
         pythonEntry: "say_hello",
+        javaEntry: "sayHello",
+        javaClass: "Solution",
+        javaParams: ["String"],
+        javaReturnType: "String",
+        cppEntry: "sayHello",
+        cppParams: ["const std::string&"],
+        cppReturnType: "std::string",
         summary: "Create your very first program that returns a warm greeting to start your coding journey.",
         description: `
 Welcome to your first quest! In computer programming tradition, every coder begins by producing a friendly greeting.
@@ -107,6 +114,13 @@ int main() {
         languages: ["python", "javascript", "java", "cpp"],
         jsEntry: "addNumbers",
         pythonEntry: "add_numbers",
+        javaEntry: "addNumbers",
+        javaClass: "Solution",
+        javaParams: ["int", "int"],
+        javaReturnType: "int",
+        cppEntry: "addNumbers",
+        cppParams: ["int", "int"],
+        cppReturnType: "int",
         summary: "Add two integers together to calculate their total sum.",
         description: `
 Computers excel at high-speed calculation. Let's build a foundation for arithmetic calculations.
@@ -176,6 +190,13 @@ int main() {
         languages: ["python", "javascript", "java", "cpp"],
         jsEntry: "checkEvenOrOdd",
         pythonEntry: "check_even_or_odd",
+        javaEntry: "checkEvenOrOdd",
+        javaClass: "Solution",
+        javaParams: ["int"],
+        javaReturnType: "String",
+        cppEntry: "checkEvenOrOdd",
+        cppParams: ["int"],
+        cppReturnType: "std::string",
         summary: "Determine whether a given number is Even or Odd using the modulus operator.",
         description: `
 In this quest, you will help our system sort numbers into two fundamental categories: Even or Odd.
@@ -252,6 +273,13 @@ int main() {
         languages: ["python", "javascript", "java", "cpp"],
         jsEntry: "reverseString",
         pythonEntry: "reverse_string",
+        javaEntry: "reverseString",
+        javaClass: "Solution",
+        javaParams: ["String"],
+        javaReturnType: "String",
+        cppEntry: "reverseString",
+        cppParams: ["std::string"],
+        cppReturnType: "std::string",
         summary: "Flip a word or sentence backwards without losing any characters.",
         description: `
 A classic interview question made easy for beginners! 
@@ -326,6 +354,13 @@ int main() {
         languages: ["python", "javascript", "java", "cpp"],
         jsEntry: "findMax",
         pythonEntry: "find_max",
+        javaEntry: "findMax",
+        javaClass: "Solution",
+        javaParams: ["int[]"],
+        javaReturnType: "int",
+        cppEntry: "findMax",
+        cppParams: ["const std::vector<int>&"],
+        cppReturnType: "int",
         summary: "Traverse a list or array of numbers and locate the largest value.",
         description: `
 When handling datasets, you frequently need to identify peaks, high scores, or highest temperatures.
@@ -413,6 +448,13 @@ int main() {
         languages: ["python", "javascript", "java", "cpp"],
         jsEntry: "fizzBuzz",
         pythonEntry: "fizz_buzz",
+        javaEntry: "fizzBuzz",
+        javaClass: "Solution",
+        javaParams: ["int"],
+        javaReturnType: "List<String>",
+        cppEntry: "fizzBuzz",
+        cppParams: ["int"],
+        cppReturnType: "std::vector<std::string>",
         summary: "The legendary developer screening problem: substitute multiples of 3 and 5 with fun words.",
         description: `
 FizzBuzz is one of the most famous coding exercises in history!
@@ -524,6 +566,13 @@ int main() {
         languages: ["python", "javascript", "java", "cpp"],
         jsEntry: "isPalindrome",
         pythonEntry: "is_palindrome",
+        javaEntry: "isPalindrome",
+        javaClass: "Solution",
+        javaParams: ["String"],
+        javaReturnType: "boolean",
+        cppEntry: "isPalindrome",
+        cppParams: ["std::string"],
+        cppReturnType: "bool",
         summary: "Check if a word reads identically forwards and backwards (like racecar or madam).",
         description: `
 A palindrome is a word, phrase, or number that reads the same backward as forward.
@@ -599,6 +648,13 @@ int main() {
         languages: ["python", "javascript", "java", "cpp"],
         jsEntry: "countVowels",
         pythonEntry: "count_vowels",
+        javaEntry: "countVowels",
+        javaClass: "Solution",
+        javaParams: ["String"],
+        javaReturnType: "int",
+        cppEntry: "countVowels",
+        cppParams: ["const std::string&"],
+        cppReturnType: "int",
         summary: "Scan a text passage and count how many vowels (a, e, i, o, u) it contains.",
         description: `
 Vowels are the musical notes of language. Let's create an efficient vowel counter!

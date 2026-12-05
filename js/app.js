@@ -487,6 +487,29 @@ function escapeHtml(str) {
     .replace(/'/g, "&#039;");
 }
 
+function deepEqualValues(a, b) {
+  if (typeof a === "number" && typeof b === "number" && isNaN(a) && isNaN(b)) return true;
+  if (a === b) return true;
+  if (typeof a !== typeof b) return false;
+  if (a === null || b === null) return a === b;
+  if (typeof a !== "object") return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  if (Array.isArray(a)) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!deepEqualValues(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const k of keysA) {
+    if (!keysB.includes(k) || !deepEqualValues(a[k], b[k])) return false;
+  }
+  return true;
+}
+
 /**
  * Safely executes JavaScript code inside an isolated Web Worker sandbox.
  * Returns a Promise that resolves to:
@@ -953,6 +976,870 @@ function runPythonInWorker(code, entryPoint, testCases, timeoutMs = 15000) {
 }
 
 // -----------------------------------------------------------------------------
+// Java & C++ Remote Sandbox Test Runner (Codapi)
+// -----------------------------------------------------------------------------
+const CODAPI_EXEC_URL = "https://api.codapi.org/v1/exec";
+const CODAPI_TIMEOUT_MS = 12000;
+const CODAPI_RESULT_START = "__CODEQUEST_RESULT_START__";
+const CODAPI_RESULT_END = "__CODEQUEST_RESULT_END__";
+
+/**
+ * Advances past a comment, string literal, or char literal starting at index `i`.
+ * Returns the new index after the skipped token, or -1 if `src[i]` does not start one.
+ */
+function skipCommentOrLiteral(src, i, { allowTextBlocks = false, allowRawStrings = false } = {}) {
+  const len = src.length;
+  const ch = src[i];
+
+  // Single-line comment //
+  if (ch === "/" && src[i + 1] === "/") {
+    let j = i + 2;
+    while (j < len && src[j] !== "\n") j++;
+    return j;
+  }
+
+  // Multi-line comment /* ... */
+  if (ch === "/" && src[i + 1] === "*") {
+    let j = i + 2;
+    while (j < len && !(src[j] === "*" && src[j + 1] === "/")) j++;
+    return Math.min(len, j + 2);
+  }
+
+  // Java text block """..."""
+  if (allowTextBlocks && ch === '"' && src.slice(i, i + 3) === '"""') {
+    let j = i + 3;
+    while (j < len) {
+      if (src[j] === "\\") {
+        j += 2;
+        continue;
+      }
+      if (src.slice(j, j + 3) === '"""') {
+        return j + 3;
+      }
+      j++;
+    }
+    return len;
+  }
+
+  // C++ raw string literal R"delim(...)delim"
+  if (allowRawStrings && ch === "R" && src[i + 1] === '"') {
+    const openParen = src.indexOf("(", i + 2);
+    if (openParen !== -1) {
+      const delim = src.slice(i + 2, openParen);
+      if (!/[\s()\\]/.test(delim)) {
+        const endMarker = ")" + delim + '"';
+        const endIdx = src.indexOf(endMarker, openParen + 1);
+        return endIdx === -1 ? len : endIdx + endMarker.length;
+      }
+    }
+  }
+
+  // Standard string "..." or char '...'
+  if (ch === '"' || ch === "'") {
+    const quote = ch;
+    let j = i + 1;
+    while (j < len) {
+      if (src[j] === "\\") {
+        j += 2;
+        continue;
+      }
+      if (src[j] === quote) {
+        return j + 1;
+      }
+      if (src[j] === "\n") {
+        return j + 1;
+      }
+      j++;
+    }
+    return len;
+  }
+
+  return -1;
+}
+
+/**
+ * Prepares student Java code for single-file Codapi execution:
+ * - Hoists top-level `import ...;` statements so they sit above the harness class.
+ * - Strips any top-level `package ...;` statement.
+ * - Removes `public` only from top-level type declarations (keeping Solution.main intact).
+ */
+function prepareJavaStudentCode(code) {
+  const imports = [];
+  const seenImports = new Set();
+  const out = [];
+  let i = 0;
+  let depth = 0;
+  const len = code.length;
+
+  while (i < len) {
+    const skipped = skipCommentOrLiteral(code, i, { allowTextBlocks: true });
+    if (skipped !== -1) {
+      out.push(code.slice(i, skipped));
+      i = skipped;
+      continue;
+    }
+
+    const ch = code[i];
+    if (ch === "{") {
+      depth++;
+      out.push(ch);
+      i++;
+      continue;
+    }
+    if (ch === "}") {
+      if (depth > 0) depth--;
+      out.push(ch);
+      i++;
+      continue;
+    }
+
+    if (depth === 0 && /[a-zA-Z_]/.test(ch)) {
+      const prev = i > 0 ? code[i - 1] : "";
+      if (!/[a-zA-Z0-9_$]/.test(prev)) {
+        // Match top-level package or import statements up to semicolon
+        const stmtMatch = code.slice(i).match(/^(package|import)\b/);
+        if (stmtMatch) {
+          let j = i;
+          while (j < len && code[j] !== ";") {
+            const innerSkip = skipCommentOrLiteral(code, j, { allowTextBlocks: true });
+            j = innerSkip !== -1 ? innerSkip : j + 1;
+          }
+          if (j < len && code[j] === ";") j++;
+          const stmt = code.slice(i, j).trim();
+          if (stmtMatch[1] === "import" && !seenImports.has(stmt)) {
+            seenImports.add(stmt);
+            imports.push(stmt);
+          }
+          i = j;
+          continue;
+        }
+
+        // Strip `public` modifier from top-level class/interface/enum/record
+        const pubMatch = code.slice(i).match(/^public\b(\s+(?:(?:final|abstract|sealed|non-sealed|static)\s+)*(?:class|interface|enum|record)\b)/);
+        if (pubMatch) {
+          i += "public".length;
+          while (i < len && /\s/.test(code[i])) i++;
+          continue;
+        }
+      }
+    }
+
+    out.push(ch);
+    i++;
+  }
+
+  return {
+    imports: imports,
+    body: out.join("").trim()
+  };
+}
+
+/**
+ * Rewrites ONLY a top-level C++ `main` function declaration/definition identifier
+ * to `__codequest_student_main` using brace-depth and literal/comment-aware scanning.
+ * Leaves variables, strings, comments, #includes, and nested members untouched.
+ */
+function rewriteCppStudentMain(code) {
+  const len = code.length;
+  const spansToReplace = [];
+  let i = 0;
+  let depth = 0;
+  let topTokens = [];
+
+  function findMatchingParen(openIdx) {
+    let k = openIdx + 1;
+    let pDepth = 1;
+    while (k < len && pDepth > 0) {
+      const sk = skipCommentOrLiteral(code, k, { allowRawStrings: true });
+      if (sk !== -1) {
+        k = sk;
+        continue;
+      }
+      if (code[k] === "(") pDepth++;
+      else if (code[k] === ")") pDepth--;
+      k++;
+    }
+    return pDepth === 0 ? k - 1 : -1;
+  }
+
+  while (i < len) {
+    const skipped = skipCommentOrLiteral(code, i, { allowRawStrings: true });
+    if (skipped !== -1) {
+      i = skipped;
+      continue;
+    }
+
+    const ch = code[i];
+
+    // Skip preprocessor directives at line start (respecting `\` continuations)
+    if (ch === "#") {
+      while (i < len) {
+        if (code[i] === "\\" && code[i + 1] === "\r" && code[i + 2] === "\n") {
+          i += 3;
+          continue;
+        }
+        if (code[i] === "\\" && code[i + 1] === "\n") {
+          i += 2;
+          continue;
+        }
+        if (code[i] === "\n") {
+          i++;
+          break;
+        }
+        i++;
+      }
+      topTokens = [];
+      continue;
+    }
+
+    if (ch === "{") {
+      depth++;
+      topTokens = [];
+      i++;
+      continue;
+    }
+    if (ch === "}") {
+      if (depth > 0) depth--;
+      topTokens = [];
+      i++;
+      continue;
+    }
+
+    if (depth === 0) {
+      if (/\s/.test(ch)) {
+        i++;
+        continue;
+      }
+      if (ch === ";") {
+        topTokens = [];
+        i++;
+        continue;
+      }
+      if (/[a-zA-Z_]/.test(ch)) {
+        let j = i + 1;
+        while (j < len && /[a-zA-Z0-9_]/.test(code[j])) j++;
+        const word = code.slice(i, j);
+
+        if (word === "main" && topTokens.length > 0) {
+          const prevTok = topTokens[topTokens.length - 1];
+          const validReturnPrev = /^(int|signed|void|auto)$/.test(prevTok);
+          if (validReturnPrev) {
+            let k = j;
+            while (k < len) {
+              if (/\s/.test(code[k])) {
+                k++;
+                continue;
+              }
+              const sk = skipCommentOrLiteral(code, k, { allowRawStrings: true });
+              if (sk !== -1) {
+                k = sk;
+                continue;
+              }
+              break;
+            }
+            if (code[k] === "(") {
+              const closeParen = findMatchingParen(k);
+              if (closeParen !== -1) {
+                let m = closeParen + 1;
+                while (m < len) {
+                  if (/\s/.test(code[m])) {
+                    m++;
+                    continue;
+                  }
+                  const sk = skipCommentOrLiteral(code, m, { allowRawStrings: true });
+                  if (sk !== -1) {
+                    m = sk;
+                    continue;
+                  }
+                  // Handle optional trailing return type `-> int` or qualifiers like `noexcept`
+                  if (code[m] === "-" && code[m + 1] === ">") {
+                    m += 2;
+                    continue;
+                  }
+                  if (/[a-zA-Z0-9_:]/.test(code[m])) {
+                    m++;
+                    continue;
+                  }
+                  break;
+                }
+                if (code[m] === "{" || code[m] === ";") {
+                  spansToReplace.push({ start: i, end: j });
+                }
+              }
+            }
+          }
+        }
+
+        topTokens.push(word);
+        i = j;
+        continue;
+      }
+
+      // Other punctuation at top level
+      topTokens.push(ch);
+    }
+
+    i++;
+  }
+
+  if (spansToReplace.length === 0) {
+    return code;
+  }
+
+  let result = "";
+  let cursor = 0;
+  for (const span of spansToReplace) {
+    result += code.slice(cursor, span.start) + "__codequest_student_main";
+    cursor = span.end;
+  }
+  result += code.slice(cursor);
+  return result;
+}
+
+function escapeCLikeString(str) {
+  return String(str)
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, '\\"')
+    .replace(/\n/g, "\\n")
+    .replace(/\r/g, "\\r")
+    .replace(/\t/g, "\\t");
+}
+
+function toJavaLiteral(val, paramType) {
+  switch (paramType) {
+    case "String":
+      return val === null || val === undefined ? "null" : `"${escapeCLikeString(val)}"`;
+    case "int":
+      return String(Math.trunc(Number(val)));
+    case "long":
+      return String(Math.trunc(Number(val))) + "L";
+    case "double":
+      return String(Number(val));
+    case "boolean":
+      return val ? "true" : "false";
+    case "int[]": {
+      const items = Array.isArray(val) ? val.map(v => Math.trunc(Number(v))).join(", ") : "";
+      return `new int[]{${items}}`;
+    }
+    case "String[]": {
+      const items = Array.isArray(val) ? val.map(v => `"${escapeCLikeString(v)}"`).join(", ") : "";
+      return `new String[]{${items}}`;
+    }
+    case "List<String>": {
+      const items = Array.isArray(val) ? val.map(v => `"${escapeCLikeString(v)}"`).join(", ") : "";
+      return `java.util.Arrays.asList(${items})`;
+    }
+    case "List<Integer>": {
+      const items = Array.isArray(val) ? val.map(v => Math.trunc(Number(v))).join(", ") : "";
+      return `java.util.Arrays.asList(${items})`;
+    }
+    default:
+      throw new Error(`Unsupported Java parameter type: ${paramType}`);
+  }
+}
+
+function getJavaJsonSerializerCall(expr, returnType) {
+  switch (returnType) {
+    case "String":
+      return `_cqJsonStr(${expr})`;
+    case "int":
+    case "long":
+    case "double":
+      return `String.valueOf(${expr})`;
+    case "boolean":
+      return `(${expr} ? "true" : "false")`;
+    case "int[]":
+      return `_cqJsonIntArray(${expr})`;
+    case "String[]":
+      return `_cqJsonStrArray(${expr})`;
+    case "List<String>":
+      return `_cqJsonStrList(${expr})`;
+    case "List<Integer>":
+      return `_cqJsonIntList(${expr})`;
+    default:
+      throw new Error(`Unsupported Java return type: ${returnType}`);
+  }
+}
+
+function buildJavaTestHarness(studentCode, problem) {
+  const prepared = prepareJavaStudentCode(studentCode);
+  const className = problem.javaClass || "Solution";
+  const methodName = problem.javaEntry;
+  const paramTypes = problem.javaParams || [];
+  const returnType = problem.javaReturnType;
+  const testCases = problem.testCases || [];
+
+  const defaultImports = ["import java.io.*;", "import java.util.*;", "import java.nio.charset.StandardCharsets;"];
+  const mergedImports = [...defaultImports];
+  for (const imp of prepared.imports) {
+    if (!mergedImports.includes(imp)) mergedImports.push(imp);
+  }
+
+  const testBlocks = testCases.map((tc, idx) => {
+    const args = tc.args || [];
+    const argExprs = paramTypes.map((pType, argIdx) => toJavaLiteral(args[argIdx], pType));
+    const callExpr = `${className}.${methodName}(${argExprs.join(", ")})`;
+    const jsonCall = getJavaJsonSerializerCall("_actual", returnType);
+
+    return `
+      if (${idx} > 0) _resultsJson.append(",");
+      {
+        long _t0 = System.nanoTime();
+        try {
+          ${returnType} _actual = ${callExpr};
+          double _ms = (System.nanoTime() - _t0) / 1_000_000.0;
+          _resultsJson.append("{\\"status\\":\\"ok\\",\\"actual\\":").append(${jsonCall}).append(",\\"duration\\":\\"").append(String.format(java.util.Locale.US, "%.1f", _ms)).append("\\"}");
+        } catch (Throwable _t) {
+          double _ms = (System.nanoTime() - _t0) / 1_000_000.0;
+          String _msg = _t.getClass().getSimpleName() + (_t.getMessage() != null ? ": " + _t.getMessage() : "");
+          _resultsJson.append("{\\"status\\":\\"error\\",\\"error\\":").append(_cqJsonStr(_msg)).append(",\\"duration\\":\\"").append(String.format(java.util.Locale.US, "%.1f", _ms)).append("\\"}");
+        }
+      }`;
+  }).join("\n");
+
+  return `${mergedImports.join("\n")}
+
+class _CodeQuestHarness {
+  private static String _cqJsonStr(String s) {
+    if (s == null) return "null";
+    StringBuilder sb = new StringBuilder("\\"");
+    for (int i = 0; i < s.length(); i++) {
+      char c = s.charAt(i);
+      if (c == '\\\\') sb.append("\\\\\\\\");
+      else if (c == '"') sb.append("\\\\\\"");
+      else if (c == '\\n') sb.append("\\\\n");
+      else if (c == '\\r') sb.append("\\\\r");
+      else if (c == '\\t') sb.append("\\\\t");
+      else if (c < 0x20) sb.append(String.format("\\\\u%04x", (int) c));
+      else sb.append(c);
+    }
+    sb.append("\\"");
+    return sb.toString();
+  }
+
+  private static String _cqJsonIntArray(int[] arr) {
+    if (arr == null) return "null";
+    StringBuilder sb = new StringBuilder("[");
+    for (int i = 0; i < arr.length; i++) {
+      if (i > 0) sb.append(",");
+      sb.append(arr[i]);
+    }
+    sb.append("]");
+    return sb.toString();
+  }
+
+  private static String _cqJsonStrArray(String[] arr) {
+    if (arr == null) return "null";
+    StringBuilder sb = new StringBuilder("[");
+    for (int i = 0; i < arr.length; i++) {
+      if (i > 0) sb.append(",");
+      sb.append(_cqJsonStr(arr[i]));
+    }
+    sb.append("]");
+    return sb.toString();
+  }
+
+  private static String _cqJsonStrList(List<String> list) {
+    if (list == null) return "null";
+    StringBuilder sb = new StringBuilder("[");
+    for (int i = 0; i < list.size(); i++) {
+      if (i > 0) sb.append(",");
+      sb.append(_cqJsonStr(list.get(i)));
+    }
+    sb.append("]");
+    return sb.toString();
+  }
+
+  private static String _cqJsonIntList(List<Integer> list) {
+    if (list == null) return "null";
+    StringBuilder sb = new StringBuilder("[");
+    for (int i = 0; i < list.size(); i++) {
+      if (i > 0) sb.append(",");
+      sb.append(list.get(i) == null ? "null" : String.valueOf(list.get(i)));
+    }
+    sb.append("]");
+    return sb.toString();
+  }
+
+  public static void main(String[] args) {
+    PrintStream _origOut = System.out;
+    ByteArrayOutputStream _logBuf = new ByteArrayOutputStream();
+    StringBuilder _resultsJson = new StringBuilder("[");
+    try {
+      System.setOut(new PrintStream(_logBuf, true, StandardCharsets.UTF_8));
+${testBlocks}
+    } finally {
+      System.out.flush();
+      System.setOut(_origOut);
+    }
+    _resultsJson.append("]");
+    String _capturedLogs = _logBuf.toString(StandardCharsets.UTF_8);
+    _origOut.println("${CODAPI_RESULT_START}");
+    _origOut.println("{\\"logs\\":" + _cqJsonStr(_capturedLogs) + ",\\"results\\":" + _resultsJson.toString() + "}");
+    _origOut.println("${CODAPI_RESULT_END}");
+  }
+}
+
+${prepared.body}
+`;
+}
+
+function toCppLiteral(val, paramType) {
+  const normalized = paramType.replace(/^const\s+/, "").replace(/&$/, "").trim();
+  switch (normalized) {
+    case "std::string":
+      return `std::string("${escapeCLikeString(val == null ? "" : val)}")`;
+    case "int":
+      return String(Math.trunc(Number(val)));
+    case "long":
+    case "long long":
+      return String(Math.trunc(Number(val))) + "LL";
+    case "double":
+      return String(Number(val));
+    case "bool":
+      return val ? "true" : "false";
+    case "std::vector<int>": {
+      const items = Array.isArray(val) ? val.map(v => Math.trunc(Number(v))).join(", ") : "";
+      return `std::vector<int>{${items}}`;
+    }
+    case "std::vector<std::string>": {
+      const items = Array.isArray(val) ? val.map(v => `std::string("${escapeCLikeString(v)}")`).join(", ") : "";
+      return `std::vector<std::string>{${items}}`;
+    }
+    default:
+      throw new Error(`Unsupported C++ parameter type: ${paramType}`);
+  }
+}
+
+function buildCppTestHarness(studentCode, problem) {
+  const rewrittenStudent = rewriteCppStudentMain(studentCode);
+  const funcName = problem.cppEntry;
+  const paramTypes = problem.cppParams || [];
+  const returnType = problem.cppReturnType;
+  const testCases = problem.testCases || [];
+
+  const testBlocks = testCases.map((tc, idx) => {
+    const args = tc.args || [];
+    const argExprs = paramTypes.map((pType, argIdx) => toCppLiteral(args[argIdx], pType));
+    const callExpr = `${funcName}(${argExprs.join(", ")})`;
+
+    return `
+  if (${idx} > 0) _resultsJson << ",";
+  {
+    auto _t0 = std::chrono::steady_clock::now();
+    try {
+      ${returnType} _actual = ${callExpr};
+      double _ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - _t0).count();
+      _resultsJson << "{\\"status\\":\\"ok\\",\\"actual\\":" << _cqToJson(_actual) << ",\\"duration\\":\\"" << std::fixed << std::setprecision(1) << _ms << "\\"}";
+    } catch (const std::exception& _e) {
+      double _ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - _t0).count();
+      _resultsJson << "{\\"status\\":\\"error\\",\\"error\\":" << _cqJsonStr(std::string(_e.what())) << ",\\"duration\\":\\"" << std::fixed << std::setprecision(1) << _ms << "\\"}";
+    } catch (...) {
+      double _ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - _t0).count();
+      _resultsJson << "{\\"status\\":\\"error\\",\\"error\\":\\"Unknown C++ exception\\",\\"duration\\":\\"" << std::fixed << std::setprecision(1) << _ms << "\\"}";
+    }
+  }`;
+  }).join("\n");
+
+  return `${rewrittenStudent}
+
+#include <iostream>
+#include <string>
+#include <vector>
+#include <sstream>
+#include <iomanip>
+#include <chrono>
+#include <exception>
+#include <cstdio>
+
+namespace _codequest_harness {
+  inline std::string _cqJsonStr(const std::string& s) {
+    std::string out = "\\"";
+    for (unsigned char c : s) {
+      if (c == '\\\\') out += "\\\\\\\\";
+      else if (c == '"') out += "\\\\\\"";
+      else if (c == '\\n') out += "\\\\n";
+      else if (c == '\\r') out += "\\\\r";
+      else if (c == '\\t') out += "\\\\t";
+      else if (c < 0x20) {
+        char buf[8];
+        std::snprintf(buf, sizeof(buf), "\\\\u%04x", (unsigned int)c);
+        out += buf;
+      } else {
+        out += static_cast<char>(c);
+      }
+    }
+    out += "\\"";
+    return out;
+  }
+
+  inline std::string _cqToJson(int v) { return std::to_string(v); }
+  inline std::string _cqToJson(long long v) { return std::to_string(v); }
+  inline std::string _cqToJson(double v) {
+    std::ostringstream oss;
+    oss << v;
+    return oss.str();
+  }
+  inline std::string _cqToJson(bool v) { return v ? "true" : "false"; }
+  inline std::string _cqToJson(const std::string& v) { return _cqJsonStr(v); }
+
+  inline std::string _cqToJson(const std::vector<int>& vec) {
+    std::ostringstream oss;
+    oss << "[";
+    for (size_t i = 0; i < vec.size(); ++i) {
+      if (i > 0) oss << ",";
+      oss << vec[i];
+    }
+    oss << "]";
+    return oss.str();
+  }
+
+  inline std::string _cqToJson(const std::vector<std::string>& vec) {
+    std::ostringstream oss;
+    oss << "[";
+    for (size_t i = 0; i < vec.size(); ++i) {
+      if (i > 0) oss << ",";
+      oss << _cqJsonStr(vec[i]);
+    }
+    oss << "]";
+    return oss.str();
+  }
+}
+
+int main() {
+  using namespace _codequest_harness;
+  std::ostringstream _logBuf;
+  std::ostringstream _resultsJson;
+  _resultsJson << "[";
+  std::streambuf* _origCoutBuf = std::cout.rdbuf(_logBuf.rdbuf());
+  try {
+${testBlocks}
+  } catch (...) {
+    std::cout.rdbuf(_origCoutBuf);
+    throw;
+  }
+  std::cout.flush();
+  std::cout.rdbuf(_origCoutBuf);
+  _resultsJson << "]";
+
+  std::cout << "${CODAPI_RESULT_START}\\n";
+  std::cout << "{\\"logs\\":" << _cqJsonStr(_logBuf.str()) << ",\\"results\\":" << _resultsJson.str() << "}\\n";
+  std::cout << "${CODAPI_RESULT_END}\\n";
+  return 0;
+}
+`;
+}
+
+function extractCodapiResultJson(stdout) {
+  if (typeof stdout !== "string") return null;
+  const startIdx = stdout.lastIndexOf(CODAPI_RESULT_START);
+  if (startIdx === -1) return null;
+  const afterStart = startIdx + CODAPI_RESULT_START.length;
+  const endIdx = stdout.indexOf(CODAPI_RESULT_END, afterStart);
+  if (endIdx === -1) return null;
+  const rawJson = stdout.slice(afterStart, endIdx).trim();
+  if (!rawJson) return null;
+  return JSON.parse(rawJson);
+}
+
+/**
+ * Compiles and executes Java or C++ solutions against all problem test cases via Codapi.
+ */
+async function runCompiledTestsInCodapi(lang, code, problem, timeoutMs = CODAPI_TIMEOUT_MS) {
+  const testCases = (problem && problem.testCases) || [];
+  const makeErrorEvaluation = (workerStarted, errorMsg) => ({
+    workerStarted: workerStarted,
+    success: false,
+    allPassed: false,
+    error: errorMsg,
+    logs: [],
+    duration: "0.0",
+    results: testCases.map(tc => ({
+      status: "error",
+      error: errorMsg,
+      expected: tc.expectedValue
+    }))
+  });
+
+  if (testCases.length === 0) {
+    return makeErrorEvaluation(false, "No test cases found to evaluate this quest.");
+  }
+
+  if (lang === "java" && (!problem.javaEntry || !problem.javaReturnType)) {
+    return makeErrorEvaluation(false, "Java test metadata is missing for this quest.");
+  }
+  if (lang === "cpp" && (!problem.cppEntry || !problem.cppReturnType)) {
+    return makeErrorEvaluation(false, "C++ test metadata is missing for this quest.");
+  }
+
+  let wrappedSource;
+  try {
+    wrappedSource = lang === "java"
+      ? buildJavaTestHarness(code || "", problem)
+      : buildCppTestHarness(code || "", problem);
+  } catch (prepErr) {
+    return makeErrorEvaluation(false, prepErr && prepErr.message ? prepErr.message : String(prepErr));
+  }
+
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = setTimeout(() => {
+    if (controller) controller.abort();
+  }, timeoutMs);
+
+  let response;
+  try {
+    response = await fetch(CODAPI_EXEC_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        sandbox: lang,
+        command: "run",
+        files: {
+          "": wrappedSource
+        }
+      }),
+      signal: controller ? controller.signal : undefined
+    });
+  } catch (netErr) {
+    clearTimeout(timer);
+    if (netErr && netErr.name === "AbortError") {
+      return makeErrorEvaluation(
+        false,
+        `Execution timed out after ${Math.round(timeoutMs / 1000)} seconds. Check for infinite loops or slow network.`
+      );
+    }
+    return makeErrorEvaluation(
+      false,
+      "Could not reach the remote compilation sandbox (network error or offline). Please check your connection and try again."
+    );
+  }
+  clearTimeout(timer);
+
+  if (response.status === 429) {
+    return makeErrorEvaluation(
+      false,
+      "Remote execution rate limit reached (HTTP 429). Please wait a moment and try again."
+    );
+  }
+
+  if (!response.ok) {
+    let detail = "";
+    try {
+      detail = (await response.text()).trim();
+    } catch (_) { }
+    const suffix = detail ? ` (${detail.slice(0, 200)})` : "";
+    return makeErrorEvaluation(
+      false,
+      `Remote execution service returned HTTP ${response.status}${suffix}.`
+    );
+  }
+
+  let payload;
+  try {
+    payload = await response.json();
+  } catch (_) {
+    return makeErrorEvaluation(false, "Malformed JSON response received from remote execution service.");
+  }
+
+  if (!payload || typeof payload !== "object" || typeof payload.ok !== "boolean") {
+    return makeErrorEvaluation(false, "Unexpected response structure from remote execution service.");
+  }
+
+  const totalDuration = typeof payload.duration === "number" ? payload.duration.toFixed(1) : "0.0";
+  const stderrText = typeof payload.stderr === "string" ? payload.stderr.trim() : "";
+  const stdoutText = typeof payload.stdout === "string" ? payload.stdout : "";
+
+  if (!payload.ok) {
+    const diag = stderrText || stdoutText.trim() || "Compilation or runtime execution failed.";
+    return {
+      workerStarted: true,
+      success: false,
+      allPassed: false,
+      error: diag,
+      logs: [],
+      duration: totalDuration,
+      results: testCases.map(tc => ({
+        status: "error",
+        error: diag.split("\n")[0] || "Compilation/Runtime Error",
+        expected: tc.expectedValue
+      }))
+    };
+  }
+
+  let parsed;
+  try {
+    parsed = extractCodapiResultJson(stdoutText);
+  } catch (_) {
+    return makeErrorEvaluation(true, "Failed to parse test evaluation output from sandbox.");
+  }
+
+  if (!parsed || !Array.isArray(parsed.results) || parsed.results.length !== testCases.length) {
+    const diag = stderrText || "Program exited before test evaluation completed.";
+    return {
+      workerStarted: true,
+      success: false,
+      allPassed: false,
+      error: diag,
+      logs: stdoutText ? stdoutText.trim().split("\n").slice(0, 200) : [],
+      duration: totalDuration,
+      results: testCases.map(tc => ({
+        status: "error",
+        error: diag,
+        expected: tc.expectedValue
+      }))
+    };
+  }
+
+  const rawLogs = typeof parsed.logs === "string" && parsed.logs.length > 0
+    ? parsed.logs.replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n").slice(0, 200)
+    : [];
+
+  let allPassed = true;
+  const mappedResults = testCases.map((tc, idx) => {
+    const item = parsed.results[idx];
+    if (!item || typeof item !== "object") {
+      allPassed = false;
+      return {
+        status: "error",
+        error: "Missing test result",
+        expected: tc.expectedValue
+      };
+    }
+    if (item.status === "error") {
+      allPassed = false;
+      return {
+        status: "error",
+        error: item.error || "Runtime error",
+        expected: tc.expectedValue,
+        duration: item.duration || "0.0"
+      };
+    }
+    const passed = deepEqualValues(item.actual, tc.expectedValue);
+    if (!passed) allPassed = false;
+    return {
+      status: passed ? "passed" : "failed",
+      actual: item.actual,
+      expected: tc.expectedValue,
+      duration: item.duration || "0.0"
+    };
+  });
+
+  if (mappedResults.length === 0) allPassed = false;
+
+  return {
+    workerStarted: true,
+    success: true,
+    allPassed: allPassed,
+    results: mappedResults,
+    logs: rawLogs,
+    duration: totalDuration,
+    error: stderrText || null
+  };
+}
+
+// -----------------------------------------------------------------------------
 // Problem Solver Page Controller (problem.html)
 // -----------------------------------------------------------------------------
 function initProblemPage() {
@@ -1391,6 +2278,82 @@ function initProblemPage() {
     return evaluation;
   }
 
+  // Real Test Suite Runner for Java and C++ (Codapi Remote Sandbox)
+  async function runCompiledTestSuite(lang) {
+    const code = codeEditor ? codeEditor.value : "";
+    const isJava = lang === "java";
+    const entryPoint = isJava
+      ? `${problem.javaClass || "Solution"}.${problem.javaEntry || "sayHello"}`
+      : (problem.cppEntry || "sayHello");
+    const envLabel = isJava
+      ? "JAVA (Codapi OpenJDK Sandbox)"
+      : "C++ (Codapi GCC/G++ Sandbox)";
+    const langDisplay = isJava ? "Java" : "C++";
+
+    // Switch to test cases view
+    consoleTabs.forEach(t => t.classList.remove("active"));
+    const testTab = document.querySelector('[data-tab="cases"]');
+    if (testTab) testTab.classList.add("active");
+    if (testCasesView) testCasesView.style.display = "block";
+    if (consoleLogsView) consoleLogsView.style.display = "none";
+    if (explanationView) explanationView.style.display = "none";
+
+    renderTestCases((problem.testCases || []).map(() => "running"));
+
+    const evaluation = await runCompiledTestsInCodapi(lang, code, problem);
+    renderTestCases(evaluation.results);
+
+    // Update Console Logs Output
+    if (consoleLogsView) {
+      const now = new Date().toLocaleTimeString();
+      let logLines = [];
+      logLines.push(`[${now}] Target Environment: ${envLabel}`);
+      logLines.push(`[${now}] Target Entry Function: ${entryPoint}()`);
+      logLines.push(`[${now}] ----------------------------------------------------`);
+
+      if (evaluation.logs && evaluation.logs.length > 0) {
+        logLines.push(`[${now}] Student Console Output:`);
+        evaluation.logs.forEach(l => logLines.push(`  > ${l}`));
+        logLines.push(`[${now}] ----------------------------------------------------`);
+      }
+
+      if (evaluation.error && (!evaluation.results || evaluation.results.length === 0 || !evaluation.workerStarted || !evaluation.success)) {
+        logLines.push(`[${now}] ${langDisplay} Diagnostic / Error:`);
+        const errLines = String(evaluation.error).split('\n');
+        errLines.forEach(el => logLines.push(`  ${el}`));
+        logLines.push(`[${now}] ----------------------------------------------------`);
+      }
+
+      if (evaluation.results && evaluation.results.length > 0 && evaluation.success) {
+        evaluation.results.forEach((res, i) => {
+          const desc = problem.testCases[i] ? problem.testCases[i].description : `Test ${i + 1}`;
+          if (res.status === "passed") {
+            logLines.push(`[${now}] Test ${i + 1} (${desc}): PASSED (${res.duration}ms)`);
+          } else if (res.status === "failed") {
+            logLines.push(`[${now}] Test ${i + 1} (${desc}): FAILED - Expected ${formatValueForDisplay(res.expected)}, Received ${formatValueForDisplay(res.actual)}`);
+          } else {
+            logLines.push(`[${now}] Test ${i + 1} (${desc}): ERROR - ${res.error || 'Execution failed'}`);
+          }
+        });
+      }
+
+      logLines.push(`[${now}] ----------------------------------------------------`);
+      const passedCount = evaluation.results ? evaluation.results.filter(r => r.status === "passed").length : 0;
+      const totalCount = (problem.testCases || []).length;
+      logLines.push(`[${now}] Status: ${passedCount}/${totalCount} test cases passed.`);
+
+      if (evaluation.allPassed && totalCount > 0) {
+        logLines.push(`[${now}] Success! Click "Submit Solution" to complete the quest and claim +${problem.xp} XP!`);
+      } else {
+        logLines.push(`[${now}] Keep going! Fix any failing tests or compiler errors and run tests again.`);
+      }
+
+      consoleLogsView.innerHTML = `<div class="console-logs-output">${escapeHtml(logLines.join('\n'))}</div>`;
+    }
+
+    return evaluation;
+  }
+
   // Run Test Cases Action
   if (runBtn) {
     runBtn.addEventListener("click", async () => {
@@ -1430,36 +2393,26 @@ function initProblemPage() {
           runBtn.disabled = false;
           runBtn.innerHTML = originalText;
         }
-      } else {
-        // Java and C++ (Untouched simulation behavior)
-        consoleTabs.forEach(t => t.classList.remove("active"));
-        const testTab = document.querySelector('[data-tab="cases"]');
-        if (testTab) testTab.classList.add("active");
-        if (testCasesView) testCasesView.style.display = "block";
-        if (consoleLogsView) consoleLogsView.style.display = "none";
-        if (explanationView) explanationView.style.display = "none";
+      } else if (activeLang === "java" || activeLang === "cpp") {
+        runBtn.disabled = true;
+        const originalText = runBtn.innerHTML;
+        runBtn.innerHTML = `<span>⏳</span> Compiling...`;
 
-        renderTestCases(problem.testCases.map(() => "running"));
-
-        setTimeout(() => {
-          renderTestCases(problem.testCases.map(() => "passed"));
-
-          if (consoleLogsView) {
-            const now = new Date().toLocaleTimeString();
-            consoleLogsView.innerHTML = `
-[${now}] Target Environment: ${activeLang.toUpperCase()}
-[${now}] Compiling test suite for "${problem.title}"...
-[${now}] Running Test 1: ${problem.testCases[0].description} -> PASSED (4ms)
-[${now}] Running Test 2: ${problem.testCases[1] ? problem.testCases[1].description : 'Check'} -> PASSED (2ms)
-[${now}] Running Test 3: ${problem.testCases[2] ? problem.testCases[2].description : 'Check'} -> PASSED (3ms)
-[${now}] ----------------------------------------------------
-[${now}] Status: All ${problem.testCases.length} sample test cases passed!
-[${now}] Note: Click "Submit Solution" to complete the quest and claim your XP!
-            `.trim();
+        try {
+          const evaluation = await runCompiledTestSuite(activeLang);
+          if (evaluation.allPassed) {
+            showToast("All test cases passed! Ready to submit.", "success");
+          } else if (evaluation.workerStarted === false) {
+            showToast(evaluation.error || "Remote execution sandbox unavailable.", "info");
+          } else if (!evaluation.success) {
+            showToast("Compilation or runtime error. Check Terminal Output.", "info");
+          } else {
+            showToast("Some test cases failed. Review the results below.", "info");
           }
-
-          showToast("All sample test cases passed! Ready to submit.", "success");
-        }, 400);
+        } finally {
+          runBtn.disabled = false;
+          runBtn.innerHTML = originalText;
+        }
       }
     });
   }
@@ -1553,24 +2506,46 @@ function initProblemPage() {
             }
           }, 1200);
         }
-      } else {
-        // Java and C++ simulation behavior
-        const isNew = markProblemCompleted(problem.id, activeLang, problem.xp);
-        renderTestCases(problem.testCases.map(() => "passed"));
+      } else if (activeLang === "java" || activeLang === "cpp") {
+        submitBtn.disabled = true;
+        const originalText = submitBtn.innerHTML;
+        submitBtn.innerHTML = `<span>⏳</span> Verifying...`;
 
+        let evaluation;
+        try {
+          evaluation = await runCompiledTestSuite(activeLang);
+        } finally {
+          submitBtn.disabled = false;
+          submitBtn.innerHTML = originalText;
+        }
+
+        // Strictly enforce: ONLY award XP and complete when ALL genuine tests pass!
+        if (!evaluation || !evaluation.allPassed || !problem.testCases || problem.testCases.length === 0) {
+          if (!problem.testCases || problem.testCases.length === 0) {
+            showToast("❌ No test cases found to evaluate this quest.", "info");
+          } else if (evaluation && evaluation.workerStarted === false) {
+            showToast(evaluation.error || "❌ Remote execution unavailable. XP not awarded.", "info");
+          } else {
+            showToast("❌ All test cases must pass before submitting!", "info");
+          }
+          return;
+        }
+
+        const isNew = markProblemCompleted(problem.id, activeLang, problem.xp);
         const langDisplay = activeLang === "cpp" ? "C++" : "Java";
+
         if (isNew) {
           showToast(`🎉 Quest Completed in ${langDisplay}! You earned +${problem.xp} XP!`, "success");
         } else {
           showToast(`⭐ ${langDisplay} solution updated in your learning record!`, "info");
         }
 
-        const currentIndex = allProblems.findIndex(p => p.id === problem.id);
-        const nextProblem = allProblems[currentIndex + 1];
-
         submitBtn.innerHTML = `<span>✓ Completed</span>`;
         submitBtn.classList.remove("btn-primary");
         submitBtn.classList.add("btn-success");
+
+        const currentIndex = allProblems.findIndex(p => p.id === problem.id);
+        const nextProblem = allProblems[currentIndex + 1];
 
         if (nextProblem) {
           setTimeout(() => {
